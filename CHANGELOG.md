@@ -11,6 +11,8 @@ release. Older entries are kept verbatim rather than rewritten as the product mo
 
 ## [Unreleased]
 
+- A selected table cell keeps its row as evidence. When a later column marks that row with a status or icon, the answer check can use it ([#1513](https://github.com/agent-labs-dev/fastbrowse/issues/1513)).
+
 - After an iframe reload, the form submission check tells Jev that the earlier form's relationship to the current form is unknown ([#1496](https://github.com/agent-labs-dev/fastbrowse/issues/1496)).
 - A commit the task orders after earlier steps ("click Reorder gallery and Cancel, then delete the image") is no longer refused as depending on an unshown condition ([#1006](https://github.com/agent-labs-dev/fastbrowse/issues/1006)). The check that judges a conditional commit saw only the page, which cannot show a dialog that was opened and cancelled, so it read the "then" as values given for later and answered the same request differently from one attempt to the next. Its questions now state the steps the run took, in order, and what the action takes from the task (it types no text), and ask for a site response only where the task waits for one; Jev still decides.
 
