@@ -25,7 +25,7 @@ jobs:
   secrets:
     if: ${{ !inputs.task }}
     permissions: {contents: read}
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,7 +87,7 @@ jobs:
       - run: uv run vale README.md CHANGELOG.md AGENTS.md CONTRIBUTING.md docs skills src scripts tests
       - name: Check stored eval manifest
         run: uv run python -m fastbrowse.evals.storage --manifest docs/results/evidence.manifest.json --check
-      - run: uv run --with pytest-xdist pytest -q -n auto
+      - run: uv run --with pytest-xdist pytest -q -n auto --dist worksteal
       # A published row cannot be hand-edited past `--publish`: the added or changed docs/results files are
       # gated against the trusted rows at the base branch, and a new results file with no ledger is refused.
       # This is deterministic, so it needs no model key and runs on a pull request.
@@ -104,7 +104,7 @@ jobs:
   evals:
     if: ${{ !inputs.task }}
     permissions: {contents: read}
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     defaults: {run: {working-directory: evals}}
     env:
       MATURIN_PEP517_ARGS: "--profile=dev"
@@ -133,7 +133,7 @@ jobs:
   hosted-simulator:
     if: ${{ !inputs.task && github.repository == 'agent-labs-dev/fastbrowse' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
     permissions: {contents: read}
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     defaults: {run: {working-directory: evals}}
     env:
       MATURIN_PEP517_ARGS: "--profile=dev"
@@ -155,7 +155,7 @@ jobs:
 
   project-rules:
     if: ${{ !inputs.task }}
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-4
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -180,7 +180,7 @@ jobs:
 
   sdk:
     if: ${{ !inputs.task }}
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -210,11 +210,11 @@ jobs:
         with: {node-version: "20", package-manager-cache: false}
       - run: node packages/sdk/test/node_floor.mjs .venv/bin/fastbrowse
 
-  # The Rust core (docs/adr/0001): fmt, clippy, nextest shard 1/3, and doctests. Shards 2-3, crate packaging,
+  # The Rust core (docs/adr/0001): fmt, clippy, nextest hash shard 1/4, and doctests. Shards 2-4, crate packaging,
   # and the Go/Java/.NET/Node client suites run in parallel in rust-tests, rust-package, and rust-clients.
   rust:
     if: ${{ !inputs.task }}
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     permissions: {contents: read}
     env:
       CARGO_INCREMENTAL: "0"
@@ -232,17 +232,29 @@ jobs:
         with:
           path: ~/.cache/cft
           key: cft-chrome-stable-v1
+      - name: Restore static ffmpeg cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/ffmpeg
+          key: ffmpeg-static-linux-x64-v1
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with: {tool: "nextest@0.9.150,mold"}
-      - name: Configure mold, Chrome and ffmpeg, then run fmt, clippy, nextest (1/3) and doctests
+      - name: Run fmt, clippy, nextest (hash 1/4) and doctests
         run: |
           if command -v mold >/dev/null 2>&1; then
             export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
           fi
+          mkdir -p "$HOME/.cache/ffmpeg"
+          export PATH="$HOME/.cache/ffmpeg:$PATH"
           (
             set -e
             if ! command -v ffmpeg >/dev/null 2>&1; then
-              sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+              if curl -sSfL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" \
+                | tar -xJf - --strip-components=2 --wildcards -C "$HOME/.cache/ffmpeg" '*/bin/ffmpeg' '*/bin/ffprobe'; then
+                chmod +x "$HOME/.cache/ffmpeg/ffmpeg" "$HOME/.cache/ffmpeg/ffprobe"
+              else
+                sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+              fi
             fi
           ) > "$RUNNER_TEMP/ffmpeg.log" 2>&1 &
           pid_ffmpeg=$!
@@ -253,18 +265,19 @@ jobs:
           export FASTBROWSE_TEST_EXTENSION_CHROME="$installed"
           cargo fmt --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo nextest run --workspace --locked --no-run
           wait "$pid_ffmpeg" || { cat "$RUNNER_TEMP/ffmpeg.log"; exit 1; }
-          cargo nextest run --workspace --locked --no-fail-fast --partition count:1/3
+          cargo nextest run --workspace --locked --no-fail-fast --partition hash:1/4
           cargo test --workspace --locked --doc
 
   rust-tests:
     if: ${{ !inputs.task }}
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     permissions: {contents: read}
     strategy:
       fail-fast: false
       matrix:
-        shard: [2, 3]
+        shard: [2, 3, 4]
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -282,19 +295,31 @@ jobs:
         with:
           path: ~/.cache/cft
           key: cft-chrome-stable-v1
+      - name: Restore static ffmpeg cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/ffmpeg
+          key: ffmpeg-static-linux-x64-v1
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with: {tool: "nextest@0.9.150,mold"}
-      - name: Run nextest shard ${{ matrix.shard }}/3
+      - name: Run nextest shard ${{ matrix.shard }}/4
         env:
           SHARD: "${{ matrix.shard }}"
         run: |
           if command -v mold >/dev/null 2>&1; then
             export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
           fi
+          mkdir -p "$HOME/.cache/ffmpeg"
+          export PATH="$HOME/.cache/ffmpeg:$PATH"
           (
             set -e
             if ! command -v ffmpeg >/dev/null 2>&1; then
-              sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+              if curl -sSfL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" \
+                | tar -xJf - --strip-components=2 --wildcards -C "$HOME/.cache/ffmpeg" '*/bin/ffmpeg' '*/bin/ffprobe'; then
+                chmod +x "$HOME/.cache/ffmpeg/ffmpeg" "$HOME/.cache/ffmpeg/ffprobe"
+              else
+                sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+              fi
             fi
           ) > "$RUNNER_TEMP/ffmpeg.log" 2>&1 &
           pid_ffmpeg=$!
@@ -303,12 +328,13 @@ jobs:
             installed=$(npx -y @puppeteer/browsers@3.2.6 install chrome@stable --path "$HOME/.cache/cft" --format '{{path}}')
           fi
           export FASTBROWSE_TEST_EXTENSION_CHROME="$installed"
+          cargo nextest run --workspace --locked --no-run
           wait "$pid_ffmpeg" || { cat "$RUNNER_TEMP/ffmpeg.log"; exit 1; }
-          cargo nextest run --workspace --locked --no-fail-fast --partition "count:${SHARD}/3"
+          cargo nextest run --workspace --locked --no-fail-fast --partition "hash:${SHARD}/4"
 
   rust-package:
     if: ${{ !inputs.task }}
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     permissions: {contents: read}
     env:
       CARGO_INCREMENTAL: "0"
@@ -321,6 +347,13 @@ jobs:
           shared-key: rust-nextest
           cache-all-crates: true
           save-if: "false"
+      - name: Restore third-party dependency target cache for packaging
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/pkg-target
+          key: cargo-pkg-deps-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-pkg-deps-${{ runner.os }}-
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with: {tool: mold}
       - name: Verify crate packaging
@@ -328,13 +361,22 @@ jobs:
           if command -v mold >/dev/null 2>&1; then
             export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
           fi
-          rm -rf ~/.cargo/registry/src/*/fastbrowse*
+          # Strip any unpacked or prebuilt workspace crates so every fastbrowse* crate is verified fresh from its tarball.
+          rm -rf ~/.cargo/registry/src/*/fastbrowse* \
+            "$HOME/.cache/pkg-target/package" \
+            "$HOME/.cache/pkg-target"/debug/*fastbrowse* \
+            "$HOME/.cache/pkg-target"/debug/deps/*fastbrowse* \
+            "$HOME/.cache/pkg-target"/debug/.fingerprint/fastbrowse*
           cargo package --workspace --exclude fastbrowse-py --exclude fastbrowse-node --exclude fastbrowse-probe --locked \
-            --target-dir "$RUNNER_TEMP/package"
+            --target-dir "$HOME/.cache/pkg-target"
+          rm -rf "$HOME/.cache/pkg-target/package" \
+            "$HOME/.cache/pkg-target"/debug/*fastbrowse* \
+            "$HOME/.cache/pkg-target"/debug/deps/*fastbrowse* \
+            "$HOME/.cache/pkg-target"/debug/.fingerprint/fastbrowse*
 
   rust-clients:
     if: ${{ !inputs.task }}
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     permissions: {contents: read}
     env:
       CARGO_INCREMENTAL: "0"
@@ -435,7 +477,7 @@ jobs:
   replay:
     if: ${{ !inputs.task }}
     permissions: {contents: read}
-    runs-on: graphide-linux-x64-32
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -461,7 +503,7 @@ jobs:
             installed=$(npx -y @puppeteer/browsers@3.2.6 install chrome@stable --path "$HOME/.cache/cft" --format '{{path}}')
           fi
           echo "FASTBROWSE_CHROME=$installed" >> "$GITHUB_ENV"
-      - run: uv run --with pytest-xdist pytest -q -n 16 -m cassette_replay tests/browser/test_native_replay.py
+      - run: uv run --with pytest-xdist pytest -q -n 16 --dist worksteal -m cassette_replay tests/browser/test_native_replay.py
         env:
           # Each task that missed is recorded here as a file, which the cassette refill reads (no log parsing).
           FASTBROWSE_REPLAY_MISSES: ${{ runner.temp }}/replay-misses
