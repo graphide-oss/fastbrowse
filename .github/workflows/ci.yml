@@ -15,6 +15,7 @@ on:
       args: {description: "Extra fastbrowse arguments, space separated", required: false, default: ""}
       max_dollars: {description: "Spend ceiling for the run", required: false, default: "2"}
       max_steps: {description: "Step ceiling for the run", required: false, default: "60"}
+      pr_mode: {description: "Run PR check matrix only (skip binaries and AUR)", required: false, default: ""}
 permissions: {}
 # A push to a pull request makes the run on its previous commit moot. Runs on `main` each finish.
 concurrency:
@@ -24,23 +25,28 @@ jobs:
   secrets:
     if: ${{ !inputs.task }}
     permissions: {contents: read}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
+      - name: Fetch HEAD ancestry
+        run: |
+          if [ -f .git/shallow ]; then
+            git fetch --no-tags --unshallow origin
+          fi
       - name: Install gitleaks
         run: |
           curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz | tar -xz -C "$RUNNER_TEMP" gitleaks
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Scan for secrets
-        # Checkout fetches other branches too; scan this build's complete ancestry, not unrelated branch content.
+        # Scan this build's complete ancestry, not unrelated branch content.
         run: gitleaks detect --source . --no-banner --redact --log-opts=HEAD
   gate:
     if: ${{ !inputs.task }}
     permissions: {contents: read, actions: read}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     strategy:
       fail-fast: false
       matrix:
@@ -49,11 +55,16 @@ jobs:
         python: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        # Full history so the publication check can read docs/results as they stand on the base branch.
-        with: {fetch-depth: 0, persist-credentials: false}
+        # Blobless full history so merge-base and publication checks read docs/results at base without fetching 90 branches' blobs.
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          fetch-tags: false
+          persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: "${{ matrix.python }}"
+          enable-cache: true
       - run: rustup show
       # `uv sync` compiles the Rust core (dev profile) into `target/`; restore the dependency build the other jobs share.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -76,7 +87,7 @@ jobs:
       - run: uv run vale README.md CHANGELOG.md AGENTS.md CONTRIBUTING.md docs skills src scripts tests
       - name: Check stored eval manifest
         run: uv run python -m fastbrowse.evals.storage --manifest docs/results/evidence.manifest.json --check
-      - run: uv run pytest -q
+      - run: uv run --with pytest-xdist pytest -q -n auto
       # A published row cannot be hand-edited past `--publish`: the added or changed docs/results files are
       # gated against the trusted rows at the base branch, and a new results file with no ledger is refused.
       # This is deterministic, so it needs no model key and runs on a pull request.
@@ -93,13 +104,19 @@ jobs:
   evals:
     if: ${{ !inputs.task }}
     permissions: {contents: read}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     defaults: {run: {working-directory: evals}}
+    env:
+      MATURIN_PEP517_ARGS: "--profile=dev"
+      CARGO_TARGET_DIR: "${{ github.workspace }}/target"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with: {python-version: "3.13"}
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
       - run: rustup show
       # The lock builds this checkout's fastbrowse, Rust core included; share the dependency build.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -114,15 +131,21 @@ jobs:
   # browser and no charge. Forks and Dependabot pull requests get no Actions secrets, so it runs only on this
   # repository's own branches and skips pull requests Dependabot opened. `check` does not need this job.
   hosted-simulator:
-    if: ${{ !inputs.task && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
+    if: ${{ !inputs.task && github.repository == 'agent-labs-dev/fastbrowse' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) }}
     permissions: {contents: read}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     defaults: {run: {working-directory: evals}}
+    env:
+      MATURIN_PEP517_ARGS: "--profile=dev"
+      CARGO_TARGET_DIR: "${{ github.workspace }}/target"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with: {python-version: "3.13"}
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: "**/uv.lock"
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with: {shared-key: python-core}
@@ -132,15 +155,19 @@ jobs:
 
   project-rules:
     if: ${{ !inputs.task }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {fetch-depth: 0, persist-credentials: false}
+        with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with: {python-version: "3.13"}
+        with:
+          python-version: "3.13"
+          enable-cache: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with: {node-version: "22"}
+        with:
+          node-version: "22"
+          cache: npm
       # The rules and actionlint run from the tools alone; the package, and the Rust core it compiles, are not needed.
       - run: uv sync --locked --no-install-project
       - run: npm ci --ignore-scripts
@@ -153,15 +180,19 @@ jobs:
 
   sdk:
     if: ${{ !inputs.task }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with: {python-version: "3.13"}
+        with:
+          python-version: "3.13"
+          enable-cache: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with: {node-version: "22"}
+        with:
+          node-version: "22"
+          cache: npm
       - run: rustup show
       # `uv sync` compiles the Rust core (dev profile) into `target/`; restore the dependency build the other jobs share.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -183,91 +214,164 @@ jobs:
   # Python suites, which reach the core through the package, run in `gate`.
   rust:
     if: ${{ !inputs.task }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-32
     permissions: {contents: read}
     env:
       # A CI build starts from a restored cache or from nothing, never from a previous step's incremental
       # state, and incremental state only slows a full build (measured: `cargo test --workspace --no-run`
       # 42 s with it, 35 s without).
       CARGO_INCREMENTAL: "0"
+      SCCACHE_DIR: "${{ runner.temp }}/sccache"
+      SCCACHE_CACHE_SIZE: "10G"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       # Installs the toolchain rust-toolchain.toml pins, so the cache below is keyed on the compiler that
       # will actually build rather than on whatever the image ships.
       - run: rustup show
-      # Without this every run compiled the whole dependency tree and all ten crates from cold. On a
-      # representative pull request (run 40900996950) 728 s of this job's 882 s was its cargo steps.
-      # Restoring `target/` and the registry leaves only the crates a change actually touched.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # `cache-all-crates` alone keeps only registry crates: the ten workspace crates, and the release addon
-          # built further down that shares their artifacts, are discarded on save unless asked for.
           cache-all-crates: true
           cache-workspace-crates: true
+      - name: Restore sccache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: sccache-rust-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            sccache-rust-${{ runner.os }}-
+      - name: Restore Chrome for Testing cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/cft
+          key: cft-chrome-stable-v1
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with: {python-version: "3.13"}
+        with:
+          python-version: "3.13"
+          enable-cache: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with: {node-version: "22", package-manager-cache: false}
-      # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The suites are where this job's time goes: measured on four cores over the same 985 tests, `cargo test
-      # --workspace` spent 382 s running them and `cargo nextest run --workspace` 161 s, because nextest
-      # schedules every test binary at once instead of one after another. It runs the same binaries.
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
-        with: {tool: nextest@0.9.150}
-      # Branded Chrome ignores --load-extension, so the extension backend's end-to-end test needs Chrome for Testing;
-      # without one it skips.
-      - name: Install Chrome for Testing
-        run: |
-          installed=$(npx -y @puppeteer/browsers@3.2.6 install chrome@stable --path "$RUNNER_TEMP/cft" --format '{{path}}')
-          echo "FASTBROWSE_TEST_EXTENSION_CHROME=$installed" >> "$GITHUB_ENV"
-      # The credential canary records a run and checks what the recording holds, and the frame tests encode; without
-      # ffmpeg each fails by name.
-      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
-      - run: cargo nextest run --workspace --locked --no-fail-fast
-      # nextest does not run doctests.
-      - run: cargo test --workspace --locked --doc
-      # The crates as `cargo publish` would package them, built from the packaged sources alone: a crate that reaches a file
-      # outside its own directory, or names another without a version, fails here instead of at a release.
-      # cargo treats a crate it verifies against as an immutable registry crate: it reuses an unpacked copy in
-      # ~/.cargo/registry/src and a build in the target directory keyed on name and version alone. The cache above
-      # restores both from other sources, so the check gets a target directory of its own and no unpacked copies.
-      - run: rm -rf ~/.cargo/registry/src/*/fastbrowse*
-      - run: >-
-          cargo package --workspace --exclude fastbrowse-py --exclude fastbrowse-node --exclude fastbrowse-probe --locked
-          --target-dir "$RUNNER_TEMP/package"
-      # The Go client against the binary just built, its scripted runs standing in for the agent. Its types are
-      # written from protocol/schema.json and committed; a schema changed without them fails here.
-      - run: cargo build -p fastbrowse-cli --features scripted --locked
+        with:
+          node-version: "22"
+          cache: npm
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with: {go-version-file: go/go.mod, cache: false}
-      - run: go -C go generate ./... && git diff --exit-code -- go
-      - run: test -z "$(gofmt -l go)" && go -C go vet ./...
-      - run: FASTBROWSE_TEST_BINARY="$PWD/target/debug/fastbrowse" go -C go test -race ./...
-      # The Java client against the same binary. Its types are written from protocol/schema.json and committed too.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with: {distribution: temurin, java-version: "17"}
-      - run: python3 scripts/java_types.py && git diff --exit-code -- java && test -z "$(git status --porcelain -- java)"
-      - run: FASTBROWSE_TEST_BINARY="$PWD/target/debug/fastbrowse" mvn -B -f java/pom.xml verify
-      # The .NET client against the same binary, its types written from protocol/schema.json and committed too.
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          cache-dependency-path: java/pom.xml
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with: {dotnet-version: "10.0.x"}
-      - run: python3 scripts/dotnet_types.py && git diff --exit-code -- dotnet
-      # From dotnet/, whose global.json picks the test runner xunit.v3 needs.
-      - run: FASTBROWSE_TEST_BINARY="$PWD/../target/debug/fastbrowse" dotnet test --solution Fastbrowse.slnx
-        working-directory: dotnet
-      # Builds the package and its Rust core, `fastbrowse._native`, which the SDK suite's own server runs on.
-      - run: uv sync --locked
-      # A debug addon: these are behaviour checks, and the release addon, a full LTO build, is built and smoke-tested in
-      # `binaries`. The release build took 86 s of this job on every run.
-      - run: cargo build -p fastbrowse-node --locked
-      - run: cp target/debug/libfastbrowse_node.so crates/fastbrowse-node/fastbrowse.node
-      - run: node --test crates/fastbrowse-node/test/core.test.ts
-      # The SDK suite again, its runs on the addon in this process instead of a fastbrowse process.
-      - run: npm ci --ignore-scripts
-      - run: FASTBROWSE_TEST_ADDON="$PWD/crates/fastbrowse-node/fastbrowse.node" npm run check:sdk
+      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with: {tool: "nextest@0.9.150,sccache,mold"}
+      - name: Configure sccache, mold, Chrome and ffmpeg
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          if command -v mold >/dev/null 2>&1; then
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+          installed=$(find "$HOME/.cache/cft" -type f -name chrome 2>/dev/null | head -n 1 || true)
+          if [ -z "$installed" ] || [ ! -x "$installed" ]; then
+            installed=$(npx -y @puppeteer/browsers@3.2.6 install chrome@stable --path "$HOME/.cache/cft" --format '{{path}}')
+          fi
+          echo "FASTBROWSE_TEST_EXTENSION_CHROME=$installed" >> "$GITHUB_ENV"
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -q && sudo apt-get install -yq ffmpeg
+          fi
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build test binaries, CLI, Node addon and client setup
+        run: |
+          npm ci --ignore-scripts &
+          pid_npm=$!
+          go -C go generate ./... && git diff --exit-code -- go && test -z "$(gofmt -l go)" && go -C go vet ./... &
+          pid_go=$!
+          python3 scripts/java_types.py && git diff --exit-code -- java && test -z "$(git status --porcelain -- java)" &
+          pid_java=$!
+          python3 scripts/dotnet_types.py && git diff --exit-code -- dotnet &
+          pid_dotnet=$!
+          cargo nextest run --workspace --locked --no-run
+          cargo build -p fastbrowse-cli --features scripted -p fastbrowse-node --locked
+          uv sync --locked
+          cp target/debug/libfastbrowse_node.so crates/fastbrowse-node/fastbrowse.node
+          wait "$pid_npm"
+          wait "$pid_go"
+          wait "$pid_java"
+          wait "$pid_dotnet"
+      - name: Run Rust suites, crate packaging, and Go/Java/.NET/Node client suites in parallel
+        run: |
+          set +e
+          SLOW_FILTER='test(/test_hung_input_reports_before_the_normal_command_deadline|layout_timeout_recovery_opens_a_fresh_tab|test_an_input_event_to_a_hung_page_fails_soon_while_the_browser_answers|test_a_page_that_never_loads_is_tried_again|test_a_failed_navigation_is_tried_again|test_back_from_a_page_opened_in_place_of_the_start_page_opens_the_start_page/)'
+
+          cargo nextest run --workspace --locked --no-fail-fast -E "$SLOW_FILTER" \
+            > "$RUNNER_TEMP/wave-nextest-slow.log" 2>&1 &
+          pid_slow=$!
+
+          sleep 1
+          cargo nextest run --workspace --locked --no-fail-fast --test-threads 24 -E "not ($SLOW_FILTER)" \
+            > "$RUNNER_TEMP/wave-nextest-main.log" 2>&1 &
+          pid_main=$!
+
+          cargo test --workspace --locked --doc \
+            > "$RUNNER_TEMP/wave-doc.log" 2>&1 &
+          pid_doc=$!
+
+          (
+            set -e
+            rm -rf ~/.cargo/registry/src/*/fastbrowse*
+            cargo package --workspace --exclude fastbrowse-py --exclude fastbrowse-node --exclude fastbrowse-probe --locked \
+              --target-dir "$RUNNER_TEMP/package"
+          ) > "$RUNNER_TEMP/wave-package.log" 2>&1 &
+          pid_pkg=$!
+
+          FASTBROWSE_TEST_BINARY="$PWD/target/debug/fastbrowse" go -C go test -race ./... \
+            > "$RUNNER_TEMP/wave-go.log" 2>&1 &
+          pid_go=$!
+
+          FASTBROWSE_TEST_BINARY="$PWD/target/debug/fastbrowse" mvn -B -f java/pom.xml verify \
+            > "$RUNNER_TEMP/wave-java.log" 2>&1 &
+          pid_java=$!
+
+          (
+            set -e
+            cd dotnet
+            FASTBROWSE_TEST_BINARY="$PWD/../target/debug/fastbrowse" dotnet test --solution Fastbrowse.slnx
+          ) > "$RUNNER_TEMP/wave-dotnet.log" 2>&1 &
+          pid_dotnet=$!
+
+          (
+            set -e
+            node --test crates/fastbrowse-node/test/core.test.ts
+            FASTBROWSE_TEST_ADDON="$PWD/crates/fastbrowse-node/fastbrowse.node" npm run check:sdk
+          ) > "$RUNNER_TEMP/wave-node-sdk.log" 2>&1 &
+          pid_node=$!
+
+          failed=0
+          for entry in \
+            "nextest-slow:$pid_slow" \
+            "nextest-main:$pid_main" \
+            "doc:$pid_doc" \
+            "package:$pid_pkg" \
+            "go:$pid_go" \
+            "java:$pid_java" \
+            "dotnet:$pid_dotnet" \
+            "node-sdk:$pid_node"
+          do
+            name="${entry%%:*}"
+            pid="${entry##*:}"
+            wait "$pid"
+            rc=$?
+            echo "::group::$name (exit $rc)"
+            cat "$RUNNER_TEMP/wave-${name}.log"
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::$name failed with exit code $rc"
+              failed=1
+            fi
+          done
+          sccache --show-stats || true
+          exit "$failed"
 
   # Every bench cassette replayed at zero latency, failing on any model request a cassette did not record. The proxy
   # has no upstream and the job no secrets, so a miss is an error, never a paid call. A change to model requests
@@ -276,23 +380,33 @@ jobs:
   replay:
     if: ${{ !inputs.task }}
     permissions: {contents: read}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with: {python-version: "3.13"}
+        with:
+          python-version: "3.13"
+          enable-cache: true
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with: {shared-key: python-core}
+      - name: Restore Chrome for Testing cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/cft
+          key: cft-chrome-stable-v1
       - run: uv sync --locked
       # FASTBROWSE_CHROME makes the module use this Chrome, so it cannot skip for want of one.
       - name: Install Chrome for Testing
         run: |
-          installed=$(npx -y @puppeteer/browsers@3.2.6 install chrome@stable --path "$RUNNER_TEMP/cft" --format '{{path}}')
+          installed=$(find "$HOME/.cache/cft" -type f -name chrome 2>/dev/null | head -n 1 || true)
+          if [ -z "$installed" ] || [ ! -x "$installed" ]; then
+            installed=$(npx -y @puppeteer/browsers@3.2.6 install chrome@stable --path "$HOME/.cache/cft" --format '{{path}}')
+          fi
           echo "FASTBROWSE_CHROME=$installed" >> "$GITHUB_ENV"
-      - run: uv run pytest -q -m cassette_replay tests/browser/test_native_replay.py
+      - run: uv run --with pytest-xdist pytest -q -n 16 -m cassette_replay tests/browser/test_native_replay.py
         env:
           # Each task that missed is recorded here as a file, which the cassette refill reads (no log parsing).
           FASTBROWSE_REPLAY_MISSES: ${{ runner.temp }}/replay-misses
@@ -312,7 +426,7 @@ jobs:
   # Linux and Windows targets; the two macOS ones, the costliest runners and the slowest to start, run in the release.
   changes:
     if: ${{ !inputs.task }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-4
     permissions: {contents: read}
     outputs:
       binaries: ${{ steps.built.outputs.binaries }}
@@ -348,14 +462,14 @@ jobs:
 
   binaries:
     needs: changes
-    if: needs.changes.outputs.binaries == 'true'
+    if: needs.changes.outputs.binaries == 'true' && !inputs.pr_mode
     permissions: {contents: read}
     uses: ./.github/workflows/binaries.yml
     with: {macos: false}
 
   aur:
     needs: changes
-    if: needs.changes.outputs.aur == 'true'
+    if: needs.changes.outputs.aur == 'true' && !inputs.pr_mode
     permissions: {contents: read}
     uses: ./.github/workflows/aur.yml
 
@@ -363,7 +477,7 @@ jobs:
   # It passes only when the Python matrix, secret scan, project rules, SDK, Rust and blog checks pass, and the binaries and the
   # Arch package each either passed or were left unbuilt by a change that could not alter them.
   check:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-4
     needs: [gate, evals, project-rules, sdk, rust, secrets, changes, replay, binaries, aur, blog]
     if: ${{ always() && !inputs.task }}
     steps:
@@ -395,7 +509,7 @@ jobs:
   realsite:
     if: ${{ inputs.task }}
     permissions: {contents: read}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -432,7 +546,7 @@ jobs:
   # the point: a post that reads as current while describing last release's behaviour is worse than no post.
   blog:
     permissions: {contents: read}
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-4
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
