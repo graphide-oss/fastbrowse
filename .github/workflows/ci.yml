@@ -263,8 +263,6 @@ jobs:
             installed=$(npx -y @puppeteer/browsers@3.2.6 install chrome@stable --path "$HOME/.cache/cft" --format '{{path}}')
           fi
           export FASTBROWSE_TEST_EXTENSION_CHROME="$installed"
-          cargo fmt --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo nextest run --workspace --locked --no-run
           wait "$pid_ffmpeg" || { cat "$RUNNER_TEMP/ffmpeg.log"; exit 1; }
           SLOW_TESTS='(package(fastbrowse-browser) & binary(dispatch) & test(=test_a_wait_with_no_deadline_on_a_still_page_ends_unchanged)) | (package(fastbrowse-browser) & binary(navigation) & test(=test_hung_input_reports_before_the_normal_command_deadline))'
@@ -273,7 +271,7 @@ jobs:
 
   rust-slow:
     if: ${{ !inputs.task }}
-    runs-on: graphide-linux-x64-8
+    runs-on: graphide-linux-x64-16
     permissions: {contents: read}
     env:
       CARGO_INCREMENTAL: "0"
@@ -283,15 +281,9 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: rust-nextest
+          shared-key: rust-slow-browser
           cache-all-crates: true
           cache-workspace-crates: true
-          save-if: "false"
-      - name: Restore Chrome for Testing cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ~/.cache/cft
-          key: cft-chrome-stable-v1
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with: {tool: mold}
       - name: Run long-deadline browser tests in parallel
@@ -300,14 +292,11 @@ jobs:
           if command -v mold >/dev/null 2>&1; then
             export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
           fi
-          installed=$(find "$HOME/.cache/cft" -type f -name chrome 2>/dev/null | head -n 1 || true)
-          if [ -z "$installed" ] || [ ! -x "$installed" ]; then
-            installed=$(npx -y @puppeteer/browsers@3.2.6 install chrome@stable --path "$HOME/.cache/cft" --format '{{path}}')
-          fi
-          export FASTBROWSE_TEST_EXTENSION_CHROME="$installed"
+          cargo test -p fastbrowse-browser --test dispatch --locked --no-run || exit 1
           cargo test -p fastbrowse-browser --test dispatch --locked -- --exact test_a_wait_with_no_deadline_on_a_still_page_ends_unchanged --nocapture \
             > "$RUNNER_TEMP/slow-dispatch.log" 2>&1 &
           pid_dispatch=$!
+          sleep 1
           cargo test -p fastbrowse-browser --test navigation --locked -- --exact test_hung_input_reports_before_the_normal_command_deadline --nocapture \
             > "$RUNNER_TEMP/slow-navigation.log" 2>&1 &
           pid_nav=$!
@@ -410,23 +399,45 @@ jobs:
             cargo-pkg-deps-${{ runner.os }}-
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with: {tool: mold}
-      - name: Verify crate packaging
+      - name: Verify fmt, clippy and crate packaging
         run: |
+          set +e
           if command -v mold >/dev/null 2>&1; then
             export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
           fi
-          # Strip any unpacked or prebuilt workspace crates so every fastbrowse* crate is verified fresh from its tarball.
-          rm -rf ~/.cargo/registry/src/*/fastbrowse* \
-            "$HOME/.cache/pkg-target/package" \
-            "$HOME/.cache/pkg-target"/debug/*fastbrowse* \
-            "$HOME/.cache/pkg-target"/debug/deps/*fastbrowse* \
-            "$HOME/.cache/pkg-target"/debug/.fingerprint/fastbrowse*
-          cargo package --workspace --exclude fastbrowse-py --exclude fastbrowse-node --exclude fastbrowse-probe --locked \
-            --target-dir "$HOME/.cache/pkg-target"
-          rm -rf "$HOME/.cache/pkg-target/package" \
-            "$HOME/.cache/pkg-target"/debug/*fastbrowse* \
-            "$HOME/.cache/pkg-target"/debug/deps/*fastbrowse* \
-            "$HOME/.cache/pkg-target"/debug/.fingerprint/fastbrowse*
+          (
+            set -e
+            cargo fmt --check
+            cargo clippy --workspace --all-targets --locked -- -D warnings
+          ) > "$RUNNER_TEMP/lint.log" 2>&1 &
+          pid_lint=$!
+          (
+            set -e
+            # Strip any unpacked or prebuilt workspace crates so every fastbrowse* crate is verified fresh from its tarball.
+            rm -rf ~/.cargo/registry/src/*/fastbrowse* \
+              "$HOME/.cache/pkg-target/package" \
+              "$HOME/.cache/pkg-target"/debug/*fastbrowse* \
+              "$HOME/.cache/pkg-target"/debug/deps/*fastbrowse* \
+              "$HOME/.cache/pkg-target"/debug/.fingerprint/fastbrowse*
+            cargo package --workspace --exclude fastbrowse-py --exclude fastbrowse-node --exclude fastbrowse-probe --locked \
+              --target-dir "$HOME/.cache/pkg-target"
+            rm -rf "$HOME/.cache/pkg-target/package" \
+              "$HOME/.cache/pkg-target"/debug/*fastbrowse* \
+              "$HOME/.cache/pkg-target"/debug/deps/*fastbrowse* \
+              "$HOME/.cache/pkg-target"/debug/.fingerprint/fastbrowse*
+          ) > "$RUNNER_TEMP/package.log" 2>&1 &
+          pid_pkg=$!
+          wait "$pid_lint"
+          rc_lint=$?
+          wait "$pid_pkg"
+          rc_pkg=$?
+          echo "::group::fmt and clippy (exit $rc_lint)"
+          cat "$RUNNER_TEMP/lint.log"
+          echo "::endgroup::"
+          echo "::group::cargo package (exit $rc_pkg)"
+          cat "$RUNNER_TEMP/package.log"
+          echo "::endgroup::"
+          test "$rc_lint" -eq 0 && test "$rc_pkg" -eq 0
 
   rust-clients:
     if: ${{ !inputs.task }}
